@@ -1,0 +1,156 @@
+include:
+  - docker-compose-rabbitmq.yml
+  - docker-compose-kafka.yml
+
+x-microservicio: &microservicio
+  restart: unless-stopped
+  mem_limit: 512m
+  networks: [vidasalud-kafka, vidasalud-rabbit, vidasalud-apps]
+
+x-depende-de-mensajeria: &depende-de-mensajeria
+  rabbit-1: { condition: service_healthy }
+  kafka-1: { condition: service_healthy }
+  kafka-2: { condition: service_healthy }
+  kafka-3: { condition: service_healthy }
+
+x-entorno-comun: &entorno-comun
+  SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-dev}
+  AZURE_TENANT_ID: ${AZURE_TENANT_ID}
+  AZURE_API_CLIENT_ID: ${AZURE_API_CLIENT_ID}
+  KAFKA_BOOTSTRAP_SERVERS: kafka-1:29092,kafka-2:29092,kafka-3:29092
+  RABBIT_ADDRESSES: rabbit-1:5672,rabbit-2:5672
+  RABBIT_USER: ${RABBIT_USER:-vidasalud}
+  RABBIT_PASS: ${RABBIT_PASS:-cambiar-esta-clave}
+  TZ: America/Santiago
+  ORACLE_URL: ${ORACLE_URL:-}
+  ORACLE_USER: ${ORACLE_USER:-}
+  ORACLE_PASSWORD: ${ORACLE_PASSWORD:-}
+
+services:
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    container_name: kafka-ui
+    restart: unless-stopped
+    ports:
+      - "8090:8080"
+    networks: [vidasalud-kafka]
+    depends_on:
+      kafka-1: { condition: service_healthy }
+    environment:
+      KAFKA_CLUSTERS_0_NAME: vidasalud
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka-1:29092,kafka-2:29092,kafka-3:29092
+      KAFKA_CLUSTERS_0_READONLY: "false"
+      DYNAMIC_CONFIG_ENABLED: "true"
+      AUTH_TYPE: LOGIN_FORM
+      SPRING_SECURITY_USER_NAME: ${KAFKA_UI_USER:-admin}
+      SPRING_SECURITY_USER_PASSWORD: ${KAFKA_UI_PASSWORD:-cambiar-esta-clave}
+
+  appointments:
+    <<: *microservicio
+    build: ../ms-vidasalud-appointments
+    volumes: ["./wallet:/wallet:ro"]
+    container_name: vidasalud-appointments
+    ports: ["8081:8081"]
+    depends_on: *depende-de-mensajeria
+    environment:
+      <<: *entorno-comun
+      CATALOG_URL: http://catalog:8082
+
+  catalog:
+    <<: *microservicio
+    build: ../ms-vidasalud-catalog
+    volumes: ["./wallet:/wallet:ro"]
+    container_name: vidasalud-catalog
+    ports: ["8082:8082"]
+    environment:
+      <<: *entorno-comun
+
+  report:
+    <<: *microservicio
+    build: ../ms-vidasalud-report
+    volumes: ["./wallet:/wallet:ro"]
+    container_name: vidasalud-report
+    ports: ["8083:8083"]
+    depends_on: *depende-de-mensajeria
+    environment:
+      <<: *entorno-comun
+
+  notifications:
+    <<: *microservicio
+    build: ../ms-vidasalud-notifications
+    container_name: vidasalud-notifications
+    depends_on: *depende-de-mensajeria
+    environment:
+      <<: *entorno-comun
+
+  rabbit-admin:
+    <<: *microservicio
+    build: ../ms-vidasalud-rabbit-admin
+    container_name: vidasalud-rabbit-admin
+    ports: ["8084:8084"]
+    depends_on: *depende-de-mensajeria
+    environment:
+      <<: *entorno-comun
+
+  kafka-admin:
+    <<: *microservicio
+    build: ../ms-vidasalud-kafka-admin
+    container_name: vidasalud-kafka-admin
+    ports: ["8085:8085"]
+    depends_on: *depende-de-mensajeria
+    environment:
+      <<: *entorno-comun
+
+  audit:
+    <<: *microservicio
+    build: ../ms-vidasalud-audit
+    volumes: ["./wallet:/wallet:ro"]
+    container_name: vidasalud-audit
+    ports: ["8086:8086"]
+    depends_on: *depende-de-mensajeria
+    environment:
+      <<: *entorno-comun
+
+  bff:
+    <<: *microservicio
+    build: ../ms-vidasalud-bff
+    container_name: vidasalud-bff
+    ports: ["8080:8080"]
+    depends_on: [appointments, catalog, report]
+    environment:
+      <<: *entorno-comun
+      APPOINTMENTS_URL: http://appointments:8081
+      CATALOG_URL: http://catalog:8082
+      REPORT_URL: http://report:8083
+      AUDIT_URL: http://audit:8086
+      RABBIT_ADMIN_URL: http://rabbit-admin:8084
+      KAFKA_ADMIN_URL: http://kafka-admin:8085
+      APP_CORS_ALLOWED_ORIGINS: http://localhost:5173,https://${SITE_HOST:-localhost}
+
+  frontend:
+    build: ../frontend-vidasalud
+    container_name: vidasalud-frontend
+    restart: unless-stopped
+    ports: ["5173:80"]
+    networks: [vidasalud-apps]
+    depends_on: [bff]
+
+  caddy:
+    image: caddy:2
+    container_name: vidasalud-caddy
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    networks: [vidasalud-apps]
+    depends_on: [frontend, bff]
+    environment:
+      SITE_HOST: ${SITE_HOST:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile
+      - caddy_data:/data
+
+networks:
+  vidasalud-apps:
+    name: vidasalud-apps
+
+volumes:
+  caddy_data:
